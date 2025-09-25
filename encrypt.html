@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>进阶自制加密算法 演示</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  body{font-family: system-ui, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial; padding:20px; max-width:900px; margin:auto;}
+  textarea{width:100%;height:120px;font-family:monospace;margin-bottom:8px}
+  input[type=text], input[type=number]{width:100%;padding:6px;margin-bottom:8px}
+  label{font-weight:600}
+  .row{display:flex;gap:8px}
+  .col{flex:1}
+  button{padding:8px 12px;margin-right:8px}
+  pre{background:#f7f7f7;padding:10px;overflow:auto}
+  .small{font-size:0.9rem;color:#555}
+</style>
+</head>
+<body>
+  <h1>进阶自制加密算法（浏览器演示）</h1>
+  <p class="small">说明：此演示用于学习与测试。它并非经过密码学审计的生产级加密，请勿用于真实敏感数据。</p>
+
+  <label>明文 / 密文（UTF-8 文本或十六进制，切换下方按钮）</label>
+  <textarea id="ioText" placeholder="在此粘贴或输入要加密的文本"></textarea>
+
+  <div class="row">
+    <div class="col">
+      <label>密钥（任意文本）</label>
+      <input id="keyInput" type="text" placeholder="输入密钥（例如：my secret key）" />
+    </div>
+    <div style="width:140px">
+      <label>轮数</label>
+      <input id="roundsInput" type="number" min="1" max="64" value="10" />
+    </div>
+  </div>
+
+  <div style="margin:8px 0">
+    <button id="encryptBtn">加密（Encrypt）</button>
+    <button id="decryptBtn">解密（Decrypt）</button>
+    <button id="toHexBtn">显示为 Hex</button>
+    <button id="toTextBtn">尝试以文本显示</button>
+    <button id="clearBtn">清空</button>
+  </div>
+
+  <label>输出（Hex / 文本）</label>
+  <pre id="outputArea"></pre>
+
+  <h3>算法说明（简要）</h3>
+  <ul>
+    <li>每轮：先对块做基于 key 的固定置换（可逆），再做 S-box 非线性替换（使用 AES S-box），最后与 keystream 做 XOR。</li>
+    <li>keystream 使用 SHA-256(key || round || counter) 连续派生（浏览器 SubtleCrypto）。</li>
+    <li>解密按逆序执行：逆 XOR -> 逆 S-box -> 逆 置换。</li>
+  </ul>
+
+<script>
+/*
+  实现要点（代码注释内有解释）：
+  - 使用 UTF-8 编码明文为字节数组
+  - keystream 由 SHA-256(key + round + counter) 扩展得到
+  - 每轮对整个字节数组做：置换 -> S-box -> XOR(keystream)
+  - 置换由 key 派生一个基于 Fisher-Yates 的固定置换（可逆）
+  - S-box 使用 AES 的 256 项 S-box（可逆）
+*/
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+// AES S-box 与逆 S-box（256 长度）
+const SBOX = [
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+];
+const INV_SBOX = (() => {
+  const inv = new Array(256);
+  for (let i=0;i<256;i++){
+    inv[SBOX[i]] = i;
+  }
+  return inv;
+})();
+
+// 将字符串或 hex 转为 Uint8Array
+function parseInput(text){
+  // 允许用户贴 hex（如果只包含 hex 和空白）
+  const s = text.trim();
+  if (/^[0-9a-fA-F\s]+$/.test(s) && s.replace(/\s+/g,'').length % 2 === 0 && /[A-Fa-f]/.test(s)) {
+    // treat as hex if contains hex letters OR user likely intended hex
+    const h = s.replace(/\s+/g,'');
+    const out = new Uint8Array(h.length/2);
+    for (let i=0;i<h.length;i+=2) out[i/2] = parseInt(h.substr(i,2),16);
+    return out;
+  } else {
+    return encoder.encode(s);
+  }
+}
+function toHex(u8){
+  return Array.from(u8).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+function tryDecodeText(u8){
+  try{
+    return decoder.decode(u8);
+  }catch(e){
+    return null;
+  }
+}
+
+// 派生固定置换（可逆）——基于 key 的伪随机，返回 index 数组
+async function derivePermutation(len, keyStr) {
+  // 基于 SHA-256(key) 生成种子流，用简单 xorshift 池初始化 LCG
+  const seedBuf = await crypto.subtle.digest('SHA-256', encoder.encode(keyStr));
+  const dv = new DataView(seedBuf);
+  let state = (dv.getUint32(0) ^ dv.getUint32(4) ^ dv.getUint32(8) ^ dv.getUint32(12)) >>> 0;
+  // xorshift32
+  const rand = () => {
+    state ^= (state << 13);
+    state ^= (state >>> 17);
+    state ^= (state << 5);
+    return (state >>> 0);
+  };
+  const arr = Array.from({length:len}, (_,i)=>i);
+  // Fisher-Yates shuffle with our PRNG
+  for (let i=len-1;i>0;i--){
+    const r = rand();
+    const j = r % (i+1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// derive keystream: generate N bytes by repeated SHA-256(key + round + counter)
+async function deriveKeystream(keyStr, roundIndex, neededBytes){
+  const chunks = Math.ceil(neededBytes / 32);
+  const out = new Uint8Array(chunks*32);
+  for (let c=0;c<chunks;c++){
+    const input = encoder.encode(keyStr + '::round=' + roundIndex + '::ctr=' + c);
+    const hash = await crypto.subtle.digest('SHA-256', input);
+    out.set(new Uint8Array(hash), c*32);
+  }
+  return out.subarray(0, neededBytes);
+}
+
+// 单轮加密（就地变更 bytes）
+async function roundEncrypt(bytes, keyStr, roundIndex){
+  const n = bytes.length;
+  // 1) permutation
+  const perm = await derivePermutation(n, keyStr + '::perm::' + roundIndex);
+  const temp = new Uint8Array(n);
+  for (let i=0;i<n;i++) temp[i] = bytes[perm[i]];
+  // 2) S-box substitution
+  for (let i=0;i<n;i++) temp[i] = SBOX[temp[i]];
+  // 3) XOR keystream
+  const ks = await deriveKeystream(keyStr, roundIndex, n);
+  for (let i=0;i<n;i++) temp[i] = temp[i] ^ ks[i];
+  // 返回 permutation（用于解密逆置换）
+  return {out: temp, perm};
+}
+
+// 单轮解密（就地变更 bytes），需要提供该轮的 perm（我们通过相同 key & round 可以重新派生）
+async function roundDecrypt(bytes, keyStr, roundIndex){
+  const n = bytes.length;
+  const ks = await deriveKeystream(keyStr, roundIndex, n);
+  // 1) XOR keystream (inverse)
+  const afterXor = new Uint8Array(n);
+  for (let i=0;i<n;i++) afterXor[i] = bytes[i] ^ ks[i];
+  // 2) inverse S-box
+  for (let i=0;i<n;i++) afterXor[i] = INV_SBOX[afterXor[i]];
+  // 3) inverse permutation: derive same perm and invert it
+  const perm = await derivePermutation(n, keyStr + '::perm::' + roundIndex);
+  const invPerm = new Uint8Array(n);
+  for (let i=0;i<n;i++) invPerm[perm[i]] = i;
+  const out = new Uint8Array(n);
+  for (let i=0;i<n;i++) out[i] = afterXor[invPerm[i]];
+  return out;
+}
+
+// 全体加密流程
+async function encryptBytes(plainBytes, keyStr, rounds){
+  let state = plainBytes;
+  const usedPerms = []; // not strictly necessary (we re-derive on decrypt), but kept for potential inspection
+  for (let r=0;r<rounds;r++){
+    const res = await roundEncrypt(state, keyStr, r);
+    state = res.out;
+    usedPerms.push(res.perm);
+  }
+  return state;
+}
+
+// 全体解密流程（逆序）
+async function decryptBytes(cipherBytes, keyStr, rounds){
+  let state = cipherBytes;
+  for (let r=rounds-1;r>=0;r--){
+    state = await roundDecrypt(state, keyStr, r);
+  }
+  return state;
+}
+
+// UI 逻辑
+document.getElementById('encryptBtn').addEventListener('click', async ()=>{
+  const txt = document.getElementById('ioText').value;
+  const key = document.getElementById('keyInput').value || '';
+  const rounds = parseInt(document.getElementById('roundsInput').value) || 10;
+  if (!txt) { alert('请输入明文或十六进制'); return; }
+  const plain = parseInput(txt);
+  const cipher = await encryptBytes(plain, key, rounds);
+  document.getElementById('outputArea').textContent = toHex(cipher);
+});
+
+document.getElementById('decryptBtn').addEventListener('click', async ()=>{
+  const txt = document.getElementById('ioText').value;
+  const key = document.getElementById('keyInput').value || '';
+  const rounds = parseInt(document.getElementById('roundsInput').value) || 10;
+  if (!txt) { alert('请输入密文（Hex）或文本'); return; }
+  const cipher = parseInput(txt);
+  try {
+    const plain = await decryptBytes(cipher, key, rounds);
+    const asText = tryDecodeText(plain);
+    if (asText !== null) {
+      document.getElementById('outputArea').textContent = asText + "\n\n(hex) " + toHex(plain);
+    } else {
+      document.getElementById('outputArea').textContent = toHex(plain);
+    }
+  } catch (e) {
+    document.getElementById('outputArea').textContent = '解密失败：' + e;
+  }
+});
+
+document.getElementById('toHexBtn').addEventListener('click', ()=>{
+  const txt = document.getElementById('ioText').value;
+  if (!txt) return;
+  const u = parseInput(txt);
+  document.getElementById('outputArea').textContent = toHex(u);
+});
+document.getElementById('toTextBtn').addEventListener('click', ()=>{
+  const txt = document.getElementById('ioText').value;
+  if (!txt) return;
+  const u = parseInput(txt);
+  const t = tryDecodeText(u);
+  document.getElementById('outputArea').textContent = t===null? '(无法以 UTF-8 显示)' : t;
+});
+document.getElementById('clearBtn').addEventListener('click', ()=>{
+  document.getElementById('ioText').value = '';
+  document.getElementById('outputArea').textContent = '';
+});
+
+</script>
+</body>
+</html>
